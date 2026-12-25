@@ -169,6 +169,50 @@ def test_load_pp_4bit_bnb_model(
     )
 
 
+@multi_gpu_test(num_gpus=2)
+def test_4bit_moe_expert_parallel(tmp_path, vllm_runner):
+    import torch
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    config = Qwen3MoeConfig(
+        vocab_size=1024,
+        hidden_size=128,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=256,
+        dtype="float16",
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(0)
+        Qwen3MoeForCausalLM(config).half().save_pretrained(tmp_path)
+
+    def generate(tp_size, use_ep=False):
+        with vllm_runner(
+            str(tmp_path),
+            quantization="bitsandbytes",
+            load_format="bitsandbytes",
+            tensor_parallel_size=tp_size,
+            enable_expert_parallel=use_ep,
+            dtype="float16",
+            max_model_len=128,
+            max_num_seqs=1,
+            gpu_memory_utilization=0.1,
+            enforce_eager=True,
+            skip_tokenizer_init=True,
+        ) as model:
+            return model.generate_greedy([[1, 5, 3, 8, 6], [8, 6, 9, 15]], max_tokens=6)
+
+    reference = generate(1)
+    assert generate(2, use_ep=True) == reference
+    assert generate(2) == reference
+
+
 @pytest.mark.skipif(
     Version(TRANSFORMERS_VERSION) >= Version("5.0.0"),
     reason="Need to add support for quantizing MoE experts with bnb in "

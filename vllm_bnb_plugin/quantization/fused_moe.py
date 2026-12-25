@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
+
 import torch
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEConfig,
@@ -40,6 +42,8 @@ class BitsAndBytesMoEMethod(FusedMoEMethodBase):
             call_fun = self._create_weights_8bit
         else:
             call_fun = self._create_weights_4bit
+        # Packed weights are already partitioned before quantization.
+        extra_weight_attrs["weight_loader"] = partial(self.load_expert_weight, layer)
         call_fun(
             layer,
             num_experts,
@@ -199,6 +203,10 @@ class BitsAndBytesMoEMethod(FusedMoEMethodBase):
         return_success: bool = False,
     ) -> bool | None:
         del weight_name
+
+        expert_id = layer.expert_map_manager.map_global_to_local(expert_id)
+        if expert_id == -1:
+            return False if return_success else None
 
         shard_dim = 0
         expert_data = param.data[expert_id]

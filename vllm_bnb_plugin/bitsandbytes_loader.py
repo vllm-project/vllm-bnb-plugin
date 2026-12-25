@@ -493,6 +493,13 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 processed_weight = weight_tensor
             yield org_weight_name, processed_weight
 
+    def _expert_weights(self, name: str, module: RoutedExperts):
+        # Checkpoints use experts.<id> even when the runner wraps RoutedExperts.
+        prefix = name.removesuffix(".routed_experts").removesuffix("experts")
+        for _, weight_name, expert_id, shard_id in self.expert_params_mapping:
+            if module.expert_map_manager.is_local_expert(expert_id):
+                yield prefix + weight_name.removesuffix("."), shard_id
+
     def _get_bnb_target_modules(self, model: nn.Module) -> None:
         """
         Identify and collect all modules that support BitsAndBytes
@@ -525,15 +532,12 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                         "Prequant BitsAndBytes 8bit models with RoutedExperts "
                         "is not supported yet."
                     )
-                # Get the corresponding weight name using module name and
-                # expert_params_mapping.
-
-                for exp in self.expert_params_mapping:
-                    weight_name = exp[1]
-                    rep_name = name.replace("experts", "") + weight_name.removesuffix(
-                        "."
-                    )
-                    self.target_modules.append(rep_name)
+                for weight_name, shard_id in self._expert_weights(name, module):
+                    self.target_modules.append(weight_name)
+                    if module.use_ep:
+                        self.tp_disabled_modules.append(weight_name)
+                    elif shard_id == "w2":
+                        self.column_sharded_weights_modules.append(weight_name)
 
         assert self.target_modules, (
             "vLLM currently does not support BNB quantization for"
@@ -560,15 +564,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             # dimension (dim=-1)
             elif isinstance(module, (RowParallelLinear,)):
                 self.column_sharded_weights_modules.append(name)
-            elif isinstance(module, RoutedExperts):
-                expert_mapping = self.expert_params_mapping
-                for exp in expert_mapping:
-                    if exp[-1] == "w2":
-                        weight_name = exp[1]
-                        rep_name = name.replace(
-                            "experts", ""
-                        ) + weight_name.removesuffix(".")
-                        self.column_sharded_weights_modules.append(rep_name)
 
     def _verify_model_compatibility(
         self, model: nn.Module, model_config: ModelConfig
@@ -673,7 +668,6 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         if not self.expert_params_mapping:
             return {}
 
-        expert_mapping = self.expert_params_mapping
         expert_qs_dict = {}
         for name, module in model.named_modules():
             if not isinstance(module, RoutedExperts):
@@ -681,14 +675,12 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             w1_states_lst = []
             w2_states_lst = []
             w3_states_lst = []
-            for exp in expert_mapping:
-                shard_id = exp[-1]
+            for weight_name, shard_id in self._expert_weights(name, module):
                 if shard_id not in ("w1", "w2", "w3"):
                     raise ValueError(
                         f"shard_id must be ['w1','w2','w3'] but got {shard_id}."
                     )
-                layer_prefix = name.split("experts")[0]
-                weight_qual_name = layer_prefix + exp[1] + "weight"
+                weight_qual_name = weight_name + ".weight"
                 quant_state = self._dequantize_dq(quant_states_dict[weight_qual_name])
                 if shard_id == "w1":
                     w1_states_lst.append(quant_state)
