@@ -702,10 +702,20 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             w2_absmax_lst = []
             w13_total_dim0 = 0
             w2_total_dim0 = 0
+            w13_ref = w1_states_lst[0]
+            w2_ref = w2_states_lst[0]
             for w1_qs, w2_qs, w3_qs in zip(w1_states_lst, w2_states_lst, w3_states_lst):
                 assert w1_qs.shape == w3_qs.shape
-                assert w1_qs.blocksize == w2_qs.blocksize == w3_qs.blocksize
-                assert w1_qs.dtype == w2_qs.dtype == w3_qs.dtype
+                # bitsandbytes selects one codebook per fused weight by quant_type.
+                if not (w13_ref.quant_type == w1_qs.quant_type == w3_qs.quant_type):
+                    raise ValueError(f"Mixed quantization types in {name}.w13_weight")
+                if w2_qs.quant_type != w2_ref.quant_type:
+                    raise ValueError(f"Mixed quantization types in {name}.w2_weight")
+                for qs in (w1_qs, w2_qs, w3_qs):
+                    if qs.blocksize != w13_ref.blocksize or qs.dtype != w13_ref.dtype:
+                        raise ValueError(
+                            f"Experts in {name} must share a blocksize and dtype"
+                        )
                 # w1 and w3 are interleaved in storage
                 w13_absmax_lst.append(w1_qs.absmax)
                 w13_absmax_lst.append(w3_qs.absmax)
@@ -718,20 +728,20 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             # Create fused quantization state for w13.
             w13_qs = QuantState(
                 absmax=w13_absmax,
-                shape=(w13_total_dim0, w1_states_lst[0].shape[1]),
-                code=w1_states_lst[0].code,
-                blocksize=w1_states_lst[0].blocksize,
-                quant_type="nf4",
-                dtype=w1_states_lst[0].dtype,
+                shape=(w13_total_dim0, w13_ref.shape[1]),
+                code=w13_ref.code,
+                blocksize=w13_ref.blocksize,
+                quant_type=w13_ref.quant_type,
+                dtype=w13_ref.dtype,
             )
             # Create fused quantization state for w2.
             w2_qs = QuantState(
                 absmax=w2_absmax,
-                shape=(w2_total_dim0, w2_states_lst[0].shape[1]),
-                code=w2_states_lst[0].code,
-                blocksize=w2_states_lst[0].blocksize,
-                quant_type="nf4",
-                dtype=w2_states_lst[0].dtype,
+                shape=(w2_total_dim0, w2_ref.shape[1]),
+                code=w2_ref.code,
+                blocksize=w2_ref.blocksize,
+                quant_type=w2_ref.quant_type,
+                dtype=w2_ref.dtype,
             )
             # The weight suffixes .w13_weight and .w2_weight are consistent
             # with the param in BitsAndBytesMoEMethod.
