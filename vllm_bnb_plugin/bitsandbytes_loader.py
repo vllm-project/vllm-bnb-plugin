@@ -91,6 +91,9 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         # Modules whose weights might have fused on disk
         # we need their output_sizes to make shard in flight correctly with TP
         self.maybe_fused_weights_modules: dict[str, list[int]] = {}
+        # KV projection shards may be replicated across tensor-parallel ranks.
+        self.row_sharded_replicas: dict[str, int] = {}
+        self.fused_shard_replicas: dict[str, list[int]] = {}
         # Store all module names (from transformers) that support
         # BNB quantization.
         self.target_modules: list[str] = []
@@ -390,6 +393,20 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         def check_match(weight_name: str, module_name: str) -> bool:
             return weight_name.removesuffix(".weight") == module_name
 
+        def shard_tp_range(
+            total_size: int,
+            shard_tp_size: int,
+            shard_tp_rank: int,
+            replicas: int = 1,
+        ) -> tuple[int, int]:
+            effective_tp_size = max(1, shard_tp_size // replicas)
+            effective_tp_rank = 0 if shard_tp_size == 1 else shard_tp_rank // replicas
+            shard_size = total_size // effective_tp_size
+            return (
+                shard_size * effective_tp_rank,
+                shard_size * (effective_tp_rank + 1),
+            )
+
         for (
             org_weight_name,
             mapped_weight_name,
@@ -427,20 +444,14 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                     weight_sub_tensor = weight_tensor[..., start_index:end_index]
                 # Weights have fused on disk. In this case, we assume that the
                 # weight and module use same name.
-                elif any(
-                    check_match(mapped_weight_name, module)
-                    for module in self.maybe_fused_weights_modules
-                ):
+                elif (
+                    matched_module := mapped_weight_name.removesuffix(".weight")
+                ) in self.maybe_fused_weights_modules:
                     # special case for fused weights
                     # get the size of each shard weight tensor
-                    total_shard_sizes = next(
-                        (
-                            sizes
-                            for module, sizes in (
-                                self.maybe_fused_weights_modules.items()
-                            )
-                            if check_match(mapped_weight_name, module)
-                        )
+                    total_shard_sizes = self.maybe_fused_weights_modules[matched_module]
+                    shard_replicas = self.fused_shard_replicas.get(
+                        matched_module, [1] * len(total_shard_sizes)
                     )
                     total_size = weight_tensor.size(0)
                     assert total_size == sum(total_shard_sizes)
@@ -448,13 +459,12 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                     total_start_index = list(
                         itertools.accumulate([0] + total_shard_sizes)
                     )[:-1]
-                    shard_weights_index = [
-                        (
-                            idx + size // tp_size * tp_rank,
-                            idx + size // tp_size * (tp_rank + 1),
-                        )
-                        for idx, size in zip(total_start_index, total_shard_sizes)
-                    ]
+                    shard_weights_index = []
+                    for idx, size, replicas in zip(
+                        total_start_index, total_shard_sizes, shard_replicas
+                    ):
+                        start, end = shard_tp_range(size, tp_size, tp_rank, replicas)
+                        shard_weights_index.append((idx + start, idx + end))
                     # slice and reorder the weight tensor
                     weight_tensor = [
                         weight_tensor[start_index:end_index, ...]
@@ -463,9 +473,12 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                     weight_sub_tensor = torch.cat(weight_tensor, dim=0)
                 # Shard by row
                 else:
-                    total_size = weight_tensor.size(0)
-                    start_index = total_size // tp_size * tp_rank
-                    end_index = total_size // tp_size * (tp_rank + 1)
+                    replicas = self.row_sharded_replicas.get(
+                        mapped_weight_name.removesuffix(".weight"), 1
+                    )
+                    start_index, end_index = shard_tp_range(
+                        weight_tensor.size(0), tp_size, tp_rank, replicas
+                    )
                     weight_sub_tensor = weight_tensor[start_index:end_index, ...]
 
                 # bitsandbytes requires data in GPU
@@ -554,7 +567,22 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             # `QKVParallelLinear` and `MergedColumnParallelLinear` might have
             # fused weights on disk. We need to use the output sizes of these
             # modules to shard the weights correctly.
-            elif isinstance(module, (QKVParallelLinear, MergedColumnParallelLinear)):
+            elif isinstance(module, QKVParallelLinear):
+                replicas = module.num_kv_head_replicas
+                self.maybe_fused_weights_modules[name] = [
+                    module.output_sizes[0],
+                    module.output_sizes[1] // replicas,
+                    module.output_sizes[2] // replicas,
+                ]
+                self.fused_shard_replicas[name] = [1, replicas, replicas]
+                if replicas > 1 and (
+                    modules_info := self.modules_mapping.get_sub_modules(name)
+                ):
+                    packed_name, sub_modules = modules_info
+                    prefix = name.removesuffix(packed_name)
+                    for sub_name in sub_modules[1:]:
+                        self.row_sharded_replicas[prefix + sub_name] = replicas
+            elif isinstance(module, MergedColumnParallelLinear):
                 self.maybe_fused_weights_modules[name] = module.output_sizes
             # In TP, these weights are partitioned along the column
             # dimension (dim=-1)
